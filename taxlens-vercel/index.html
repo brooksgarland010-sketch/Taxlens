@@ -1,0 +1,721 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <title>TaxLens – AI Tax Assistant 2024</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@400;600;700&family=DM+Sans:wght@300;400;500;600&display=swap" rel="stylesheet" />
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body, #root { height: 100%; background: #0e1117; }
+    ::-webkit-scrollbar { width: 5px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: #2e3a4a; border-radius: 3px; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+<script type="text/babel">
+const { useState, useRef, useCallback, useEffect } = React;
+
+/* ── Tax constants 2024 ─────────────────────────────── */
+const STD_DED = { single:14600, mfj:29200, mfs:14600, hoh:21900 };
+const BRACKETS = {
+  single:[[11600,.10],[47150,.12],[100525,.22],[191950,.24],[243725,.32],[609350,.35],[1e9,.37]],
+  mfj:   [[23200,.10],[94300,.12],[201050,.22],[383900,.24],[487450,.32],[731200,.35],[1e9,.37]],
+  mfs:   [[11600,.10],[47150,.12],[100525,.22],[191950,.24],[243725,.32],[365600,.35],[1e9,.37]],
+  hoh:   [[16550,.10],[63100,.12],[100500,.22],[191950,.24],[243700,.32],[609350,.35],[1e9,.37]],
+};
+function calcTax(income, filing) {
+  const br = BRACKETS[filing] || BRACKETS.single;
+  let tax=0, prev=0;
+  for (const [cap,rate] of br) {
+    if (income <= prev) break;
+    tax += (Math.min(income,cap)-prev)*rate;
+    prev=cap;
+  }
+  return Math.max(0,tax);
+}
+const fmt = n => n==null ? "—" : "$"+Number(n).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2});
+const toB64 = file => new Promise((res,rej)=>{ const r=new FileReader(); r.onload=()=>res(r.result.split(",")[1]); r.onerror=rej; r.readAsDataURL(file); });
+const mime = f => f.type==="application/pdf"?"application/pdf":f.type==="image/png"?"image/png":"image/jpeg";
+
+const DEDUCTIONS = [
+  {id:"mortgage",   name:"Mortgage Interest",         desc:"Interest paid on home loans (Form 1098, Box 1)",           cat:"Housing",    max:null},
+  {id:"salt",       name:"State & Local Taxes (SALT)", desc:"State income + property taxes — capped at $10,000",        cat:"Taxes",      max:10000},
+  {id:"charitable", name:"Charitable Contributions",  desc:"Cash & non-cash donations to qualifying organisations",    cat:"Giving",     max:null},
+  {id:"medical",    name:"Medical Expenses",           desc:"Amounts exceeding 7.5% of your AGI",                       cat:"Health",     max:null},
+  {id:"student",    name:"Student Loan Interest",      desc:"Above-the-line deduction, up to $2,500",                  cat:"Education",  max:2500},
+  {id:"homeoffice", name:"Home Office",                desc:"Dedicated workspace — self-employed filers only",          cat:"Business",   max:null},
+  {id:"mileage",    name:"Business Mileage",           desc:"67¢ per mile in 2024 for qualifying business travel",      cat:"Business",   max:null},
+  {id:"ira",        name:"Traditional IRA Contributions",desc:"Up to $7,000 ($8,000 if age 50+)",                      cat:"Retirement", max:7000},
+  {id:"hsa",        name:"HSA Contributions",          desc:"Up to $4,150 single / $8,300 family in 2024",             cat:"Health",     max:8300},
+  {id:"childcare",  name:"Child & Dependent Care",     desc:"Up to $3,000 (1 child) or $6,000 (2+ children)",         cat:"Family",     max:6000},
+];
+const CHIPS = ["Can I deduct home office?","Standard vs itemized?","Am I EITC eligible?","Reduce my tax bill","What counts as mileage?"];
+
+/* ── CSS ─────────────────────────────────────────────── */
+const CSS = `
+.app{display:flex;flex-direction:column;height:100vh;font-family:'DM Sans',sans-serif;background:#0e1117;color:#e8dfc8;}
+.topbar{display:flex;align-items:center;justify-content:space-between;padding:0 20px;height:56px;background:#13191f;border-bottom:1px solid #1f2c38;flex-shrink:0;gap:10px;}
+.logo{display:flex;align-items:center;gap:9px;font-family:'Playfair Display',serif;font-size:18px;color:#e8dfc8;white-space:nowrap;}
+.logo-icon{width:30px;height:30px;background:linear-gradient(135deg,#c9a84c,#a07230);border-radius:6px;display:flex;align-items:center;justify-content:center;font-size:15px;flex-shrink:0;}
+.top-stats{display:flex;align-items:center;gap:14px;font-size:12px;color:#8fa3b5;}
+.top-stats strong{color:#c9a84c;}
+.year-badge{font-size:11px;color:#c9a84c;border:1px solid rgba(201,168,76,.4);padding:3px 10px;border-radius:20px;white-space:nowrap;}
+.body{display:flex;flex:1;overflow:hidden;}
+/* sidebar */
+.sidebar{width:210px;background:#13191f;border-right:1px solid #1f2c38;padding:20px 0;flex-shrink:0;overflow-y:auto;}
+.nav-sec{font-size:10px;color:#4a6070;letter-spacing:2px;text-transform:uppercase;padding:0 18px 8px;margin-top:18px;}
+.nav-sec:first-child{margin-top:0;}
+.nav-item{display:flex;align-items:center;gap:10px;padding:10px 18px;cursor:pointer;font-size:12.5px;color:#8fa3b5;border-left:3px solid transparent;transition:all .15s;}
+.nav-item:hover{color:#e8dfc8;background:rgba(255,255,255,.03);}
+.nav-item.active{color:#e8dfc8;background:rgba(201,168,76,.08);border-left-color:#c9a84c;}
+.ndot{width:6px;height:6px;border-radius:50%;flex-shrink:0;}
+.ndot.done{background:#2a6b3c;} .ndot.pending{background:#c9a84c;} .ndot.empty{background:#2e3a4a;}
+/* content */
+.content{flex:1;overflow-y:auto;padding:28px 36px;}
+/* chat */
+.chat-panel{width:320px;background:#13191f;border-left:1px solid #1f2c38;display:flex;flex-direction:column;flex-shrink:0;}
+.chat-hdr{padding:14px 18px;border-bottom:1px solid #1f2c38;display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;}
+.odot{width:7px;height:7px;border-radius:50%;background:#3fb68a;flex-shrink:0;box-shadow:0 0 6px #3fb68a88;}
+.chat-msgs{flex:1;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:12px;}
+.msg-ai{background:#1c2730;border:1px solid #2a3844;border-radius:12px 12px 12px 3px;padding:10px 13px;font-size:12px;line-height:1.7;color:#c8d8e8;}
+.msg-user{background:rgba(201,168,76,.12);border:1px solid rgba(201,168,76,.25);border-radius:12px 12px 3px 12px;padding:10px 13px;font-size:12px;line-height:1.7;color:#e8dfc8;align-self:flex-end;max-width:90%;}
+.msg-lbl{font-size:9px;letter-spacing:1.5px;text-transform:uppercase;color:#4a6070;margin-bottom:4px;}
+.chip-row{display:flex;flex-wrap:wrap;gap:5px;padding:8px 14px 0;}
+.chip{background:#1c2730;border:1px solid #2a3844;border-radius:14px;padding:4px 10px;font-size:10.5px;color:#8fa3b5;cursor:pointer;transition:all .15s;}
+.chip:hover{border-color:#c9a84c;color:#c9a84c;}
+.chat-in-area{padding:12px 14px;border-top:1px solid #1f2c38;display:flex;gap:8px;}
+.chat-in{flex:1;background:#1c2730;border:1px solid #2a3844;border-radius:8px;padding:9px 12px;color:#e8dfc8;font-size:12px;font-family:'DM Sans',sans-serif;outline:none;resize:none;line-height:1.5;}
+.chat-in::placeholder{color:#4a6070;}
+.chat-send-btn{background:#c9a84c;color:#0e1117;border:none;border-radius:8px;padding:9px 12px;cursor:pointer;font-size:15px;align-self:flex-end;transition:opacity .15s;}
+.chat-send-btn:hover{opacity:.85;} .chat-send-btn:disabled{opacity:.35;cursor:default;}
+/* cards */
+.page-title{font-family:'Playfair Display',serif;font-size:24px;font-weight:600;color:#e8dfc8;margin-bottom:4px;}
+.page-sub{font-size:13px;color:#6a8090;margin-bottom:26px;}
+.card{background:#13191f;border:1px solid #1f2c38;border-radius:12px;padding:22px 26px;margin-bottom:18px;}
+.card-title{font-size:13px;font-weight:600;color:#c8d8e8;margin-bottom:16px;display:flex;align-items:center;gap:8px;}
+/* upload */
+.upload-zone{border:2px dashed #2a3844;border-radius:12px;padding:36px 20px;text-align:center;cursor:pointer;transition:all .2s;background:#0e1117;}
+.upload-zone:hover,.upload-zone.drag{border-color:#c9a84c;background:rgba(201,168,76,.04);}
+.upload-icon{font-size:34px;margin-bottom:10px;}
+.upload-title{font-size:14px;font-weight:600;color:#c8d8e8;margin-bottom:5px;}
+.upload-sub{font-size:11.5px;color:#6a8090;}
+.doc-list{display:flex;flex-direction:column;gap:9px;margin-top:14px;}
+.doc-card{background:#0e1117;border:1px solid #1f2c38;border-radius:10px;padding:12px 14px;display:flex;align-items:center;gap:12px;}
+.doc-thumb{width:38px;height:48px;background:#1c2730;border-radius:6px;display:flex;align-items:center;justify-content:center;font-size:18px;flex-shrink:0;border:1px solid #2a3844;overflow:hidden;}
+.doc-thumb img{width:100%;height:100%;object-fit:cover;}
+.doc-info{flex:1;min-width:0;}
+.doc-name{font-size:12.5px;font-weight:500;color:#c8d8e8;margin-bottom:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.doc-meta{font-size:10.5px;color:#6a8090;}
+.doc-status{font-size:10.5px;padding:2px 9px;border-radius:20px;font-weight:500;white-space:nowrap;}
+.doc-status.scanning{background:rgba(201,168,76,.15);color:#c9a84c;}
+.doc-status.done{background:rgba(63,182,138,.12);color:#3fb68a;}
+.doc-status.error{background:rgba(224,92,106,.12);color:#e05c6a;}
+.doc-remove{background:none;border:none;color:#4a6070;cursor:pointer;font-size:15px;padding:4px;transition:color .15s;flex-shrink:0;}
+.doc-remove:hover{color:#e05c6a;}
+/* extracted */
+.ext-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;}
+.ext-field{background:#0e1117;border:1px solid #1f2c38;border-radius:8px;padding:10px 12px;}
+.ext-lbl{font-size:9.5px;color:#6a8090;letter-spacing:1px;text-transform:uppercase;margin-bottom:4px;}
+.ext-val{font-size:14px;font-weight:500;color:#e8dfc8;}
+.ext-val.money{color:#c9a84c;font-family:'Playfair Display',serif;}
+.ext-val.green{color:#3fb68a;}
+/* form */
+.form-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px;}
+.form-group{display:flex;flex-direction:column;gap:5px;}
+.form-lbl{font-size:10.5px;color:#6a8090;letter-spacing:.5px;text-transform:uppercase;}
+.inp{background:#0e1117;border:1px solid #1f2c38;border-radius:8px;padding:10px 13px;color:#e8dfc8;font-size:13.5px;font-family:'DM Sans',sans-serif;outline:none;width:100%;transition:border-color .15s;}
+.inp:focus{border-color:#c9a84c;}
+.inp::placeholder{color:#4a6070;}
+.sel{background:#0e1117;border:1px solid #1f2c38;border-radius:8px;padding:10px 13px;color:#e8dfc8;font-size:13.5px;font-family:'DM Sans',sans-serif;outline:none;width:100%;cursor:pointer;}
+/* deductions */
+.ded-row{display:flex;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid #1a2430;}
+.ded-row:last-child{border-bottom:none;}
+.chk{width:19px;height:19px;border-radius:5px;border:2px solid #2a3844;background:transparent;display:flex;align-items:center;justify-content:center;cursor:pointer;flex-shrink:0;transition:all .15s;}
+.chk.checked{background:#c9a84c;border-color:#c9a84c;color:#0e1117;font-size:11px;font-weight:700;}
+.ded-info{flex:1;min-width:0;}
+.ded-name{font-size:12.5px;font-weight:500;color:#c8d8e8;margin-bottom:1px;}
+.ded-desc{font-size:10.5px;color:#6a8090;}
+.ded-inp{background:#0e1117;border:1px solid #1f2c38;border-radius:6px;padding:6px 10px;color:#e8dfc8;font-size:12.5px;font-family:'DM Sans',sans-serif;outline:none;width:90px;text-align:right;}
+.ded-amt{font-size:13px;font-weight:600;color:#3fb68a;min-width:72px;text-align:right;}
+/* summary */
+.sum-row{display:flex;justify-content:space-between;padding:9px 0;border-bottom:1px solid #1a2430;font-size:12.5px;}
+.sum-row:last-child{border-bottom:none;}
+.sum-key{color:#8fa3b5;} .sum-val{color:#e8dfc8;font-weight:500;}
+.sum-val.red{color:#e05c6a;} .sum-val.green{color:#3fb68a;} .sum-val.gold{color:#c9a84c;}
+.result-box{border-radius:12px;padding:22px;text-align:center;margin-bottom:18px;}
+.result-box.refund{background:rgba(63,182,138,.08);border:1px solid rgba(63,182,138,.3);}
+.result-box.owe{background:rgba(224,92,106,.08);border:1px solid rgba(224,92,106,.3);}
+.result-lbl{font-size:10px;letter-spacing:2px;text-transform:uppercase;margin-bottom:7px;opacity:.7;}
+.result-amt{font-family:'Playfair Display',serif;font-size:40px;font-weight:700;}
+.result-amt.refund{color:#3fb68a;} .result-amt.owe{color:#e05c6a;}
+.result-sub{font-size:11.5px;color:#6a8090;margin-top:5px;}
+/* buttons */
+.btn{background:#c9a84c;color:#0e1117;border:none;padding:11px 22px;border-radius:8px;font-size:13px;font-weight:600;font-family:'DM Sans',sans-serif;cursor:pointer;transition:opacity .15s;}
+.btn:hover{opacity:.85;} .btn:disabled{opacity:.35;cursor:default;}
+.btn-outline{background:transparent;color:#c8d8e8;border:1px solid #2a3844;padding:11px 22px;border-radius:8px;font-size:13px;font-family:'DM Sans',sans-serif;cursor:pointer;transition:all .15s;}
+.btn-outline:hover{border-color:#c9a84c;color:#c9a84c;}
+.btn-sm{padding:7px 14px;font-size:12px;}
+.divider{border-top:1px solid #1f2c38;margin:18px 0;}
+.tag{display:inline-block;font-size:10px;padding:2px 7px;border-radius:4px;background:rgba(201,168,76,.12);color:#c9a84c;border:1px solid rgba(201,168,76,.25);}
+.tag.blue{background:rgba(70,130,200,.12);color:#6ab0e8;border-color:rgba(70,130,200,.25);}
+.tag.green{background:rgba(63,182,138,.12);color:#3fb68a;border-color:rgba(63,182,138,.25);}
+.spinner{display:inline-block;width:13px;height:13px;border:2px solid rgba(201,168,76,.3);border-top-color:#c9a84c;border-radius:50%;animation:spin .7s linear infinite;}
+@keyframes spin{to{transform:rotate(360deg);}}
+.progress-bar{height:3px;background:#1f2c38;border-radius:2px;margin-bottom:24px;}
+.progress-fill{height:100%;background:linear-gradient(90deg,#c9a84c,#a07230);border-radius:2px;transition:width .4s ease;}
+.hl-box{background:rgba(201,168,76,.06);border:1px solid rgba(201,168,76,.2);border-radius:10px;padding:14px 16px;margin-bottom:14px;font-size:12.5px;color:#c8d8e8;line-height:1.7;}
+.warn-box{background:rgba(224,92,106,.07);border:1px solid rgba(224,92,106,.25);border-radius:8px;padding:11px 13px;font-size:11.5px;color:#e8a3aa;margin-top:10px;line-height:1.6;}
+.breadcrumb{display:flex;align-items:center;gap:7px;font-size:11.5px;color:#4a6070;margin-bottom:20px;}
+.breadcrumb-cur{color:#c9a84c;}
+.type-badge{font-size:10.5px;padding:2px 9px;border-radius:4px;font-weight:600;}
+.type-badge.w2{background:rgba(70,130,200,.15);color:#6ab0e8;}
+.type-badge.n1099{background:rgba(201,168,76,.15);color:#c9a84c;}
+.src-hdr{display:flex;align-items:center;gap:9px;margin-bottom:12px;padding-bottom:10px;border-bottom:1px solid #1a2430;}
+/* api key screen */
+.setup-screen{display:flex;align-items:center;justify-content:center;height:100vh;background:#0e1117;padding:24px;}
+.setup-card{background:#13191f;border:1px solid #1f2c38;border-radius:16px;padding:40px 36px;max-width:440px;width:100%;text-align:center;}
+.setup-logo{font-size:40px;margin-bottom:16px;}
+.setup-title{font-family:'Playfair Display',serif;font-size:26px;color:#e8dfc8;margin-bottom:8px;}
+.setup-sub{font-size:13px;color:#6a8090;margin-bottom:28px;line-height:1.6;}
+.setup-inp{background:#0e1117;border:1px solid #1f2c38;border-radius:8px;padding:12px 15px;color:#e8dfc8;font-size:14px;font-family:'DM Sans',sans-serif;outline:none;width:100%;margin-bottom:14px;transition:border-color .15s;}
+.setup-inp:focus{border-color:#c9a84c;}
+.setup-inp::placeholder{color:#4a6070;}
+.setup-hint{font-size:11.5px;color:#4a6070;margin-top:12px;line-height:1.6;}
+.setup-hint a{color:#c9a84c;text-decoration:none;}
+.setup-hint a:hover{text-decoration:underline;}
+.setup-warn{background:rgba(224,92,106,.08);border:1px solid rgba(224,92,106,.2);border-radius:8px;padding:10px 13px;font-size:11px;color:#e8a3aa;margin-top:12px;text-align:left;line-height:1.6;}
+/* mobile bottom nav */
+.mobile-nav{display:none;background:#13191f;border-top:1px solid #1f2c38;padding:8px 0 10px;}
+.mobile-nav-items{display:flex;justify-content:space-around;}
+.mobile-nav-item{display:flex;flex-direction:column;align-items:center;gap:3px;padding:6px 12px;cursor:pointer;color:#6a8090;font-size:10px;transition:color .15s;}
+.mobile-nav-item.active{color:#c9a84c;}
+.mobile-nav-icon{font-size:20px;}
+/* quick facts sidebar block */
+.qf-block{padding:4px 18px;font-size:11.5px;color:#6a8090;line-height:2.1;}
+.qf-block span{color:#c9a84c;}
+/* mobile chat toggle */
+.chat-fab{display:none;position:fixed;bottom:76px;right:18px;width:48px;height:48px;border-radius:50%;background:#c9a84c;color:#0e1117;border:none;font-size:22px;cursor:pointer;box-shadow:0 4px 16px rgba(0,0,0,.4);z-index:100;align-items:center;justify-content:center;}
+.chat-modal{display:none;position:fixed;inset:0;z-index:200;background:#13191f;flex-direction:column;}
+.chat-modal-header{display:flex;align-items:center;justify-content:space-between;padding:14px 18px;border-bottom:1px solid #1f2c38;}
+.chat-close{background:none;border:none;color:#8fa3b5;font-size:22px;cursor:pointer;}
+@media (max-width: 768px) {
+  .sidebar{display:none;}
+  .chat-panel{display:none;}
+  .chat-fab{display:flex;}
+  .mobile-nav{display:block;}
+  .content{padding:20px 16px;}
+  .form-grid{grid-template-columns:1fr;}
+  .ext-grid{grid-template-columns:1fr;}
+  .topbar{padding:0 14px;}
+  .top-stats{display:none;}
+  .page-title{font-size:20px;}
+  .card{padding:16px 18px;}
+  .ded-inp{width:75px;}
+  .btn,.btn-outline{padding:10px 16px;font-size:12.5px;}
+}
+@media (max-width: 900px) and (min-width: 769px) {
+  .chat-panel{width:260px;}
+  .sidebar{width:180px;}
+}
+`;
+
+/* ── API key setup screen ───────────────────────────── */
+function SetupScreen({ onSave }) {
+  const [key, setKey] = useState("");
+  const [err, setErr] = useState("");
+  const save = () => {
+    const k = key.trim();
+    if (!k.startsWith("sk-ant-")) { setErr("Key should start with sk-ant- — check console.anthropic.com"); return; }
+    localStorage.setItem("taxlens_apikey", k);
+    onSave(k);
+  };
+  return (
+    <div className="setup-screen">
+      <div className="setup-card">
+        <div className="setup-logo">⚖️</div>
+        <div className="setup-title">TaxLens</div>
+        <div className="setup-sub">Enter your Anthropic API key to enable W-2 / 1099 scanning and the AI tax advisor. Your key is stored only in this browser.</div>
+        <input className="setup-inp" type="password" placeholder="sk-ant-api03-..." value={key}
+          onChange={e => { setKey(e.target.value); setErr(""); }}
+          onKeyDown={e => e.key === "Enter" && save()} />
+        {err && <div className="warn-box">⚠ {err}</div>}
+        <button className="btn" style={{width:"100%",marginTop:8}} onClick={save} disabled={!key.trim()}>Launch TaxLens →</button>
+        <div className="setup-hint">
+          Get a free API key at <a href="https://console.anthropic.com" target="_blank">console.anthropic.com</a><br/>
+          Your key is saved locally in your browser and never sent anywhere except directly to Anthropic's API.
+        </div>
+        <div className="setup-warn">
+          🔒 <strong>Security note:</strong> This is a local app — your API key and tax data stay on your device. Do not share this HTML file with your key pre-filled, or share screenshots showing the key.
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ── Main app ───────────────────────────────────────── */
+function TaxLens({ apiKey, onReset }) {
+  const [page, setPage] = useState("upload");
+  const [documents, setDocuments] = useState([]);
+  const [filing, setFiling] = useState("single");
+  const [name, setName] = useState("");
+  const [dragging, setDragging] = useState(false);
+  const [deductions, setDeductions] = useState(
+    DEDUCTIONS.reduce((a,d)=>({...a,[d.id]:{checked:false,amount:""}}),{})
+  );
+  const [messages, setMessages] = useState([{role:"ai",text:"Hi! I'm your 2024 tax advisor. Upload your W-2s and 1099s and I'll help maximise your refund. Ask me anything!"}]);
+  const [chatIn, setChatIn] = useState("");
+  const [chatLoading, setChatLoading] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false); // mobile
+  const chatEndRef = useRef(null);
+  const fileRef = useRef(null);
+
+  useEffect(()=>{ chatEndRef.current?.scrollIntoView({behavior:"smooth"}); },[messages]);
+
+  /* ── derived ── */
+  const allIncome = documents.filter(d=>d.data).reduce((s,d)=>{
+    const x=d.data;
+    return s+parseFloat(x.wages_tips||x.nonemployee_comp||x.gross_distribution||x.interest_income||x.dividends||0);
+  },0);
+  const allWithheld = documents.filter(d=>d.data).reduce((s,d)=>s+parseFloat(d.data.federal_tax_withheld||0),0);
+  const totalItemized = DEDUCTIONS.reduce((s,d)=>{
+    const e=deductions[d.id]; if(!e.checked) return s;
+    const a=parseFloat(e.amount)||0;
+    return s+(d.max?Math.min(a,d.max):a);
+  },0);
+  const stdDed = STD_DED[filing]||14600;
+  const useItemized = totalItemized > stdDed;
+  const dedUsed = useItemized ? totalItemized : stdDed;
+  const taxableIncome = Math.max(0, allIncome - dedUsed);
+  const estTax = calcTax(taxableIncome, filing);
+  const refund = allWithheld - estTax;
+  const effRate = allIncome>0 ? (estTax/allIncome)*100 : 0;
+  const progress = {upload:.1,info:.35,deductions:.65,summary:1}[page]||.1;
+  const docsDone = documents.filter(d=>d.status==="done").length;
+
+  /* ── file scanning ── */
+  const scanDoc = useCallback(async (doc) => {
+    try {
+      const b64 = await toB64(doc.file);
+      const mediaType = mime(doc.file);
+      const contentBlock = mediaType === "application/pdf"
+        ? {type:"document",source:{type:"base64",media_type:mediaType,data:b64}}
+        : {type:"image",source:{type:"base64",media_type:mediaType,data:b64}};
+
+      const res = await fetch("/api/claude",{
+        method:"POST",
+        headers:{"Content-Type":"application/json","anthropic-version":"2023-06-01"},
+        body:JSON.stringify({
+          model:"claude-sonnet-4-20250514", max_tokens:1000,
+          messages:[{role:"user",content:[
+            contentBlock,
+            {type:"text",text:`Extract all data from this tax document. Return ONLY valid JSON, no markdown, no explanation.
+
+Form types: W-2, 1099-NEC, 1099-INT, 1099-DIV, 1099-MISC, 1099-R, 1099-G, other.
+
+Return exactly this structure (null for missing fields):
+{
+  "form_type":"W-2",
+  "tax_year":"2024",
+  "employer_or_payer":"Company Name",
+  "ein":"XX-XXXXXXX",
+  "employee_name":"Full Name",
+  "employee_ssn_last4":"XXXX",
+  "wages_tips":0,
+  "federal_tax_withheld":0,
+  "state_wages":0,
+  "state_tax_withheld":0,
+  "social_security_wages":0,
+  "social_security_tax":0,
+  "medicare_wages":0,
+  "medicare_tax":0,
+  "nonemployee_comp":null,
+  "gross_distribution":null,
+  "taxable_amount":null,
+  "interest_income":null,
+  "dividends":null,
+  "qualified_dividends":null,
+  "notes":"Any important observations"
+}`}
+          ]}]
+        })
+      });
+      const json = await res.json();
+      let parsed={};
+      try { parsed=JSON.parse(json.content?.[0]?.text||"{}"); } catch { parsed={form_type:"Unknown",notes:"Parse error."}; }
+      setDocuments(prev=>prev.map(d=>d.id===doc.id?{...d,status:"done",data:parsed,type:parsed.form_type}:d));
+    } catch(e) {
+      setDocuments(prev=>prev.map(d=>d.id===doc.id?{...d,status:"error"}:d));
+    }
+  },[apiKey]);
+
+  const handleFiles = useCallback(async(files)=>{
+    const newDocs = Array.from(files).map(f=>({
+      id:Math.random().toString(36).slice(2),file:f,name:f.name,
+      size:(f.size/1024).toFixed(0)+" KB",status:"scanning",data:null,type:null,
+      preview:f.type.startsWith("image/")?URL.createObjectURL(f):null,
+    }));
+    setDocuments(prev=>[...prev,...newDocs]);
+    for(const d of newDocs) await scanDoc(d);
+  },[scanDoc]);
+
+  const onDrop=(e)=>{e.preventDefault();setDragging(false);handleFiles(e.dataTransfer.files);};
+  const removeDoc=(id)=>setDocuments(prev=>prev.filter(d=>d.id!==id));
+
+  /* ── chat ── */
+  const sendChat = async(txt)=>{
+    const q=(txt||chatIn).trim(); if(!q||chatLoading) return;
+    setChatIn(""); setChatOpen(true);
+    setMessages(prev=>[...prev,{role:"user",text:q}]);
+    setChatLoading(true);
+    const ctx=`Filing:${filing}, Gross income:${fmt(allIncome)}, Withheld:${fmt(allWithheld)}, Est.tax:${fmt(estTax)}, Refund/owed:${fmt(refund)}, Deductions:${fmt(dedUsed)} (${useItemized?"itemized":"standard"}). Docs:${documents.map(d=>d.type).filter(Boolean).join(", ")||"none"}.`;
+    try {
+      const history = messages.slice(-10).map(m=>({role:m.role==="ai"?"assistant":"user",content:m.text}));
+      const res = await fetch("/api/claude",{
+        method:"POST",
+        headers:{"Content-Type":"application/json","anthropic-version":"2023-06-01"},
+        body:JSON.stringify({
+          model:"claude-sonnet-4-20250514", max_tokens:800,
+          system:`You are a knowledgeable US tax advisor for 2024 returns. Be concise and practical. Context: ${ctx} Always note this is general guidance, not professional advice.`,
+          messages:[...history,{role:"user",content:q}]
+        })
+      });
+      const json=await res.json();
+      setMessages(prev=>[...prev,{role:"ai",text:json.content?.[0]?.text||"Sorry, no response."}]);
+    } catch {
+      setMessages(prev=>[...prev,{role:"ai",text:"Connection error — check your internet and API key."}]);
+    } finally { setChatLoading(false); }
+  };
+
+  /* ── chat panel (shared between sidebar and modal) ── */
+  const ChatContent = () => (
+    <>
+      <div className="chat-msgs">
+        {messages.map((m,i)=>(
+          <div key={i}>
+            <div className="msg-lbl">{m.role==="ai"?"Advisor":"You"}</div>
+            <div className={m.role==="ai"?"msg-ai":"msg-user"} style={{whiteSpace:"pre-wrap"}}>{m.text}</div>
+          </div>
+        ))}
+        {chatLoading&&<div><div className="msg-lbl">Advisor</div><div className="msg-ai"><span className="spinner"/></div></div>}
+        <div ref={chatEndRef}/>
+      </div>
+      <div className="chip-row">
+        {CHIPS.map(s=><span key={s} className="chip" onClick={()=>sendChat(s)}>{s}</span>)}
+      </div>
+      <div className="chat-in-area">
+        <textarea className="chat-in" rows={2} placeholder="Ask about deductions, credits, filing..."
+          value={chatIn} onChange={e=>setChatIn(e.target.value)}
+          onKeyDown={e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();sendChat();}}}/>
+        <button className="chat-send-btn" disabled={chatLoading||!chatIn.trim()} onClick={()=>sendChat()}>↑</button>
+      </div>
+    </>
+  );
+
+  /* ── pages ── */
+  const pageUpload = (
+    <div>
+      <div className="breadcrumb"><span>2024 Return</span><span style={{opacity:.4}}>›</span><span className="breadcrumb-cur">Upload Documents</span></div>
+      <div className="page-title">Upload Tax Documents</div>
+      <div className="page-sub">W-2s, 1099s and other forms — Claude scans and extracts all data automatically</div>
+      <div className="card">
+        <div className={"upload-zone"+(dragging?" drag":"")}
+          onDrop={onDrop} onDragOver={e=>{e.preventDefault();setDragging(true);}} onDragLeave={()=>setDragging(false)}
+          onClick={()=>fileRef.current?.click()}>
+          <input ref={fileRef} type="file" accept="image/*,.pdf" multiple hidden onChange={e=>handleFiles(e.target.files)}/>
+          <div className="upload-icon">📄</div>
+          <div className="upload-title">Drop your tax forms here</div>
+          <div className="upload-sub">W-2 · 1099-NEC · 1099-INT · 1099-DIV · 1099-R · PDF or photo</div>
+          <div className="upload-sub" style={{marginTop:6}}>Tap to browse — multiple files OK</div>
+          <button className="btn btn-sm" style={{marginTop:14}} onClick={e=>{e.stopPropagation();fileRef.current?.click();}}>Browse Files</button>
+        </div>
+        {documents.length>0&&(
+          <div className="doc-list">
+            {documents.map(doc=>(
+              <div className="doc-card" key={doc.id}>
+                <div className="doc-thumb">{doc.preview?<img src={doc.preview} alt=""/>:<span>📑</span>}</div>
+                <div className="doc-info">
+                  <div className="doc-name">{doc.name}</div>
+                  <div className="doc-meta">{doc.size}{doc.type&&<> · <span className="tag">{doc.type}</span></>}{doc.data?.employer_or_payer&&<> · {doc.data.employer_or_payer}</>}</div>
+                </div>
+                <span className={"doc-status "+doc.status}>
+                  {doc.status==="scanning"?<><span className="spinner" style={{marginRight:4}}/>Scanning</>:doc.status==="done"?"✓ Done":"⚠ Error"}
+                </span>
+                <button className="doc-remove" onClick={()=>removeDoc(doc.id)}>✕</button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+      {documents.some(d=>d.data)&&(
+        <div className="card">
+          <div className="card-title">📊 Extracted Data</div>
+          {documents.filter(d=>d.data).map(doc=>(
+            <div key={doc.id} style={{marginBottom:18}}>
+              <div className="src-hdr">
+                <span className={"type-badge "+(doc.type?.startsWith("W")?"w2":"n1099")}>{doc.type||"Form"}</span>
+                <span style={{fontSize:13,color:"#c8d8e8",fontWeight:500}}>{doc.data.employer_or_payer||"Unknown Payer"}</span>
+                {doc.data.tax_year&&<span style={{fontSize:11,color:"#6a8090",marginLeft:"auto"}}>TY {doc.data.tax_year}</span>}
+              </div>
+              <div className="ext-grid">
+                {doc.data.wages_tips>0&&<div className="ext-field"><div className="ext-lbl">Wages / Tips</div><div className="ext-val money">{fmt(doc.data.wages_tips)}</div></div>}
+                {doc.data.nonemployee_comp>0&&<div className="ext-field"><div className="ext-lbl">Nonemployee Comp</div><div className="ext-val money">{fmt(doc.data.nonemployee_comp)}</div></div>}
+                {doc.data.interest_income>0&&<div className="ext-field"><div className="ext-lbl">Interest Income</div><div className="ext-val money">{fmt(doc.data.interest_income)}</div></div>}
+                {doc.data.dividends>0&&<div className="ext-field"><div className="ext-lbl">Total Dividends</div><div className="ext-val money">{fmt(doc.data.dividends)}</div></div>}
+                {doc.data.gross_distribution>0&&<div className="ext-field"><div className="ext-lbl">Gross Distribution</div><div className="ext-val money">{fmt(doc.data.gross_distribution)}</div></div>}
+                {doc.data.federal_tax_withheld>=0&&<div className="ext-field"><div className="ext-lbl">Federal Withheld</div><div className="ext-val green">{fmt(doc.data.federal_tax_withheld)}</div></div>}
+                {doc.data.state_tax_withheld>0&&<div className="ext-field"><div className="ext-lbl">State Withheld</div><div className="ext-val">{fmt(doc.data.state_tax_withheld)}</div></div>}
+                {doc.data.employee_name&&<div className="ext-field"><div className="ext-lbl">Taxpayer</div><div className="ext-val">{doc.data.employee_name}</div></div>}
+              </div>
+              {doc.data.notes&&<div style={{fontSize:10.5,color:"#6a8090",marginTop:8}}>📌 {doc.data.notes}</div>}
+            </div>
+          ))}
+        </div>
+      )}
+      <div style={{display:"flex",justifyContent:"flex-end"}}>
+        <button className="btn" onClick={()=>setPage("info")} disabled={documents.length===0}>Continue →</button>
+      </div>
+    </div>
+  );
+
+  const pageInfo = (
+    <div>
+      <div className="breadcrumb"><span>2024 Return</span><span style={{opacity:.4}}>›</span><span className="breadcrumb-cur">Filing Info</span></div>
+      <div className="page-title">Filing Information</div>
+      <div className="page-sub">Confirm your details for the correct tax bracket</div>
+      <div className="card">
+        <div className="card-title">👤 Personal Details</div>
+        <div className="form-grid">
+          <div className="form-group"><label className="form-lbl">Full Name</label>
+            <input className="inp" placeholder="As on your SSN card" value={name} onChange={e=>setName(e.target.value)}
+              defaultValue={documents.find(d=>d.data?.employee_name)?.data?.employee_name||""}/>
+          </div>
+          <div className="form-group"><label className="form-lbl">Filing Status</label>
+            <select className="sel" value={filing} onChange={e=>setFiling(e.target.value)}>
+              <option value="single">Single</option>
+              <option value="mfj">Married Filing Jointly</option>
+              <option value="mfs">Married Filing Separately</option>
+              <option value="hoh">Head of Household</option>
+            </select>
+          </div>
+        </div>
+      </div>
+      <div className="card">
+        <div className="card-title">💼 Income Summary</div>
+        {documents.filter(d=>d.data).map(doc=>{
+          const inc=parseFloat(doc.data.wages_tips||doc.data.nonemployee_comp||doc.data.gross_distribution||doc.data.interest_income||doc.data.dividends||0);
+          const wit=parseFloat(doc.data.federal_tax_withheld||0);
+          return(<div className="sum-row" key={doc.id}>
+            <span className="sum-key">{doc.type} — {doc.data.employer_or_payer||"Unknown"}</span>
+            <span style={{display:"flex",gap:18}}>
+              <span className="sum-val">{fmt(inc)}</span>
+              <span className="sum-val green">−{fmt(wit)} withheld</span>
+            </span>
+          </div>);
+        })}
+        <div className="divider"/>
+        <div className="sum-row"><span style={{fontWeight:600,color:"#c8d8e8"}}>Total Gross Income</span><span style={{fontWeight:600,color:"#c9a84c",fontSize:15}}>{fmt(allIncome)}</span></div>
+        <div className="sum-row"><span style={{fontWeight:600,color:"#c8d8e8"}}>Total Federal Withheld</span><span style={{fontWeight:600,color:"#3fb68a",fontSize:15}}>{fmt(allWithheld)}</span></div>
+      </div>
+      <div style={{display:"flex",justifyContent:"space-between"}}>
+        <button className="btn-outline" onClick={()=>setPage("upload")}>← Back</button>
+        <button className="btn" onClick={()=>setPage("deductions")}>Deductions →</button>
+      </div>
+    </div>
+  );
+
+  const pageDed = (
+    <div>
+      <div className="breadcrumb"><span>2024 Return</span><span style={{opacity:.4}}>›</span><span className="breadcrumb-cur">Deductions</span></div>
+      <div className="page-title">Deductions</div>
+      <div className="page-sub">Check all that apply — we compare standard vs. itemized automatically</div>
+      <div className="hl-box">
+        <strong style={{color:"#c9a84c"}}>Standard Deduction: {fmt(stdDed)}</strong> for {filing==="mfj"?"Married Filing Jointly":filing==="hoh"?"Head of Household":"Single / MFS"} in 2024.
+        {" "}Your itemized total is <strong style={{color:totalItemized>stdDed?"#3fb68a":"#c8d8e8"}}>{fmt(totalItemized)}</strong>.
+        {" "}{totalItemized>stdDed?"✅ Itemizing saves you more.":"📌 Standard deduction is currently better."}
+      </div>
+      <div className="card">
+        {DEDUCTIONS.map(d=>{
+          const e=deductions[d.id];
+          const toggle=()=>setDeductions(p=>({...p,[d.id]:{...p[d.id],checked:!p[d.id].checked}}));
+          const setAmt=v=>setDeductions(p=>({...p,[d.id]:{...p[d.id],amount:v}}));
+          const a=parseFloat(e.amount)||0;
+          const capped=d.max?Math.min(a,d.max):a;
+          return(<div className="ded-row" key={d.id}>
+            <div className={"chk"+(e.checked?" checked":"")} onClick={toggle}>{e.checked?"✓":""}</div>
+            <div className="ded-info">
+              <div className="ded-name">{d.name} <span className="tag" style={{marginLeft:4}}>{d.cat}</span></div>
+              <div className="ded-desc">{d.desc}{d.max?` — max ${fmt(d.max)}`:""}</div>
+            </div>
+            {e.checked&&(
+              <div style={{display:"flex",flexDirection:"column",alignItems:"flex-end",gap:2}}>
+                <input className="ded-inp" type="number" placeholder="0.00" value={e.amount} onChange={ev=>setAmt(ev.target.value)}/>
+                {d.max&&a>d.max&&<span style={{fontSize:9.5,color:"#e05c6a"}}>Capped at {fmt(d.max)}</span>}
+              </div>
+            )}
+            <div className="ded-amt">{e.checked&&a>0?`−${fmt(capped)}`:"—"}</div>
+          </div>);
+        })}
+      </div>
+      <div style={{display:"flex",justifyContent:"space-between"}}>
+        <button className="btn-outline" onClick={()=>setPage("info")}>← Back</button>
+        <button className="btn" onClick={()=>setPage("summary")}>View Summary →</button>
+      </div>
+    </div>
+  );
+
+  const pageSummary = (
+    <div>
+      <div className="breadcrumb"><span>2024 Return</span><span style={{opacity:.4}}>›</span><span className="breadcrumb-cur">Tax Summary</span></div>
+      <div className="page-title">Tax Summary</div>
+      <div className="page-sub">2024 Federal Income Tax Estimate</div>
+      <div className={"result-box "+(refund>=0?"refund":"owe")}>
+        <div className="result-lbl">{refund>=0?"Estimated Refund":"Estimated Amount Owed"}</div>
+        <div className={"result-amt "+(refund>=0?"refund":"owe")}>{fmt(Math.abs(refund))}</div>
+        <div className="result-sub">Effective rate: {effRate.toFixed(1)}%</div>
+      </div>
+      <div className="card">
+        <div className="card-title">📋 Return Breakdown</div>
+        <div className="sum-row"><span className="sum-key">Gross Income</span><span className="sum-val gold">{fmt(allIncome)}</span></div>
+        <div className="sum-row"><span className="sum-key">{useItemized?"Itemized Deductions":"Standard Deduction"}</span><span className="sum-val">−{fmt(dedUsed)}</span></div>
+        <div className="sum-row"><span className="sum-key">Taxable Income</span><span className="sum-val gold">{fmt(taxableIncome)}</span></div>
+        <div className="divider"/>
+        <div className="sum-row"><span className="sum-key">Estimated Tax</span><span className="sum-val red">−{fmt(estTax)}</span></div>
+        <div className="sum-row"><span className="sum-key">Federal Taxes Withheld</span><span className="sum-val green">+{fmt(allWithheld)}</span></div>
+        <div className="divider"/>
+        <div className="sum-row" style={{fontWeight:600,fontSize:14}}>
+          <span style={{color:"#c8d8e8"}}>{refund>=0?"Refund":"Balance Due"}</span>
+          <span style={{color:refund>=0?"#3fb68a":"#e05c6a"}}>{fmt(Math.abs(refund))}</span>
+        </div>
+      </div>
+      {!useItemized&&(
+        <div className="warn-box">💡 <strong>Standard deduction ({fmt(stdDed)}) used.</strong> You'd need {fmt(stdDed-totalItemized)} more in itemized expenses to benefit from itemizing. Ask the advisor for tips.</div>
+      )}
+      <div className="card">
+        <div className="card-title">📄 Documents Filed</div>
+        {documents.filter(d=>d.data).map(doc=>(
+          <div className="sum-row" key={doc.id}>
+            <span className="sum-key"><span className={"type-badge "+(doc.type?.startsWith("W")?"w2":"n1099")} style={{marginRight:8}}>{doc.type}</span>{doc.data.employer_or_payer}</span>
+            <span className="sum-val gold">{fmt(parseFloat(doc.data.wages_tips||doc.data.nonemployee_comp||doc.data.interest_income||doc.data.dividends||0))}</span>
+          </div>
+        ))}
+      </div>
+      <div style={{display:"flex",justifyContent:"space-between",gap:10,flexWrap:"wrap"}}>
+        <button className="btn-outline" onClick={()=>setPage("deductions")}>← Edit Deductions</button>
+        <button className="btn-outline" onClick={()=>setPage("upload")}>Upload More Forms</button>
+      </div>
+    </div>
+  );
+
+  const PAGES = {upload:pageUpload,info:pageInfo,deductions:pageDed,summary:pageSummary};
+  const NAV = [
+    {id:"upload",label:"Upload Docs",icon:"📤",status:documents.length>0?"done":"empty"},
+    {id:"info",label:"Filing Info",icon:"👤",status:filing?"done":"empty"},
+    {id:"deductions",label:"Deductions",icon:"📝",status:Object.values(deductions).some(d=>d.checked)?"done":"empty"},
+    {id:"summary",label:"Summary",icon:"📊",status:docsDone>0?"done":"empty"},
+  ];
+
+  return (
+    <div className="app">
+      <style>{CSS}</style>
+      <header className="topbar">
+        <div className="logo">
+          <div className="logo-icon">⚖️</div>
+          <div>
+            <div>TaxLens</div>
+            <div style={{fontSize:9,color:"#6a8090",letterSpacing:2,textTransform:"uppercase"}}>AI Tax Assistant</div>
+          </div>
+        </div>
+        <div className="top-stats">
+          {allIncome>0&&<span>Income: <strong>{fmt(allIncome)}</strong></span>}
+          {allWithheld>0&&<span>Withheld: <strong style={{color:"#3fb68a"}}>{fmt(allWithheld)}</strong></span>}
+        </div>
+        <div style={{display:"flex",alignItems:"center",gap:10}}>
+          <span className="year-badge">TY 2024</span>
+          
+        </div>
+      </header>
+
+      <div className="body">
+        {/* Desktop sidebar */}
+        <nav className="sidebar">
+          <div className="nav-sec">Filing Steps</div>
+          {NAV.map(n=>(
+            <div key={n.id} className={"nav-item"+(page===n.id?" active":"")} onClick={()=>setPage(n.id)}>
+              <span>{n.icon}</span><span style={{flex:1}}>{n.label}</span>
+              <div className={"ndot "+n.status}/>
+            </div>
+          ))}
+          {allIncome>0&&(<>
+            <div className="nav-sec" style={{marginTop:24}}>Quick Facts</div>
+            <div className="qf-block">
+              <div>Gross: <span>{fmt(allIncome)}</span></div>
+              <div>Withheld: <span style={{color:"#3fb68a"}}>{fmt(allWithheld)}</span></div>
+              <div>Est. Tax: <span style={{color:"#e05c6a"}}>{fmt(estTax)}</span></div>
+              <div style={{marginTop:4,paddingTop:5,borderTop:"1px solid #1f2c38"}}>
+                {refund>=0?"Refund: ":"Owed: "}<strong style={{color:refund>=0?"#3fb68a":"#e05c6a"}}>{fmt(Math.abs(refund))}</strong>
+              </div>
+            </div>
+          </>)}
+        </nav>
+
+        {/* Main content */}
+        <main className="content">
+          <div className="progress-bar"><div className="progress-fill" style={{width:`${progress*100}%`}}/></div>
+          {PAGES[page]}
+        </main>
+
+        {/* Desktop chat */}
+        <aside className="chat-panel">
+          <div className="chat-hdr"><div className="odot"/>Tax Advisor<span style={{fontSize:9,color:"#4a6070",marginLeft:"auto",letterSpacing:1}}>AI · 2024 IRS Rules</span></div>
+          <ChatContent/>
+        </aside>
+      </div>
+
+      {/* Mobile bottom nav */}
+      <div className="mobile-nav">
+        <div className="mobile-nav-items">
+          {NAV.map(n=>(
+            <div key={n.id} className={"mobile-nav-item"+(page===n.id?" active":"")} onClick={()=>setPage(n.id)}>
+              <span className="mobile-nav-icon">{n.icon}</span>
+              <span>{n.label}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Mobile chat FAB */}
+      <button className="chat-fab" onClick={()=>setChatOpen(true)}>💬</button>
+
+      {/* Mobile chat modal */}
+      {chatOpen&&(
+        <div className="chat-modal" style={{display:"flex"}}>
+          <div className="chat-modal-header">
+            <div style={{display:"flex",alignItems:"center",gap:8}}>
+              <div className="odot"/><strong>Tax Advisor</strong>
+            </div>
+            <button className="chat-close" onClick={()=>setChatOpen(false)}>✕</button>
+          </div>
+          <ChatContent/>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ── Root ───────────────────────────────────────────── */
+function App() {
+  return <TaxLens apiKey={null} onReset={null}/>;
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+</script>
+</body>
+</html>
